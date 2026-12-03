@@ -54,7 +54,7 @@ class AMSAdapter(EngineAdapter):
     analysis clips explicit frame selections to the available frame count.
     """
 
-    HANDLER_VERSION = "5"
+    HANDLER_VERSION = "6"
 
     _AMS_ENERGY_COMPONENTS: tuple[str, ...] = (
         "E_pot",  # 1: Total potential
@@ -521,7 +521,7 @@ class AMSAdapter(EngineAdapter):
         dtype=float,
         reporter=None,
     ) -> tuple[list[np.ndarray], list[int], int]:
-        """Read RKF coordinate frames directly as ``History/Coords(n)``."""
+        """Read selected KF/RKF coordinate frames in angstrom."""
         n_frames = AMSAdapter._history_frame_count(kf, frame_indices=frame_indices)
         source_indices = AMSAdapter._normalized_frame_indices(frame_indices, n_frames)
         progress_message = (
@@ -535,24 +535,27 @@ class AMSAdapter(EngineAdapter):
         layout_cache: dict[str, str] = {}
         for done, source_index in enumerate(source_indices, start=1):
             step_number = int(step_numbers[source_index]) if source_index < step_numbers.size else None
+            coordinate_prefix = "Coords"
             raw = AMSAdapter._read_history_source_variable(
                 kf,
-                "Coords",
+                coordinate_prefix,
                 source_index,
                 step_number=step_number,
                 layout_cache=layout_cache,
             )
             if raw is None:
+                coordinate_prefix = "Coordinates"
                 raw = AMSAdapter._read_history_source_variable(
                     kf,
-                    "Coordinates",
+                    coordinate_prefix,
                     source_index,
                     step_number=step_number,
                     layout_cache=layout_cache,
                 )
             if raw is None:
                 continue
-            entries.append(np.asarray(raw, dtype=dtype).ravel())
+            factor = AMSAdapter._history_length_factor(layout_cache.get(coordinate_prefix))
+            entries.append(np.asarray(raw, dtype=dtype).ravel() * factor)
             loaded_source_indices.append(source_index)
             if callable(reporter):
                 reporter("load", done, len(source_indices), progress_message)
@@ -1317,7 +1320,10 @@ class AMSAdapter(EngineAdapter):
         for source_index, flat in zip(source_indices, coord_entries):
             if flat.size % 3 != 0:
                 continue
-            coords = flat.reshape(-1, 3) * BOHR_TO_ANG
+            # Direct reads already honor the native KF layout's length units.
+            # The legacy section fallback contains standard AMS Bohr values.
+            factor = 1.0 if direct_coord_entries else BOHR_TO_ANG
+            coords = flat.reshape(-1, 3) * factor
             frames.append(coords)
             loaded_source_indices.append(source_index)
 
@@ -1333,8 +1339,18 @@ class AMSAdapter(EngineAdapter):
             if callable(reporter) and not direct_coord_entries:
                 reporter("load", fi + 1, n_frames, "Reading AMS coordinates from History")
 
-        elements = self._elements_from_history(kf, history_data, n_atoms)
         all_iterations = self._iterations_from_general(kf, source_n_frames)
+        if direct_coord_entries:
+            source_index = loaded_source_indices[0]
+            atom_names = self._read_history_source_variable(
+                kf,
+                "Atom names",
+                source_index,
+                step_number=int(all_iterations[source_index]),
+            )
+            if atom_names is not None:
+                history_data = {"Atom names": atom_names}
+        elements = self._elements_from_history(kf, history_data, n_atoms)
         iterations = np.asarray([all_iterations[i] for i in loaded_source_indices], dtype=int)
         atom_ids = list(range(1, n_atoms + 1))
         atom_labels = np.tile(np.asarray(elements, dtype=object), (n_frames, 1))

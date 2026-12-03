@@ -430,6 +430,77 @@ def test_ams_load_trajectory_prefers_direct_coords_over_single_history_section_f
     assert trajectory.positions[2, 1, 0] == pytest.approx(4.0 * 0.529177210903)
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("indexed_names", [False, True])
+def test_ams_standalone_trajectory_units_and_species_match_across_loaders(
+    monkeypatch, streaming, indexed_names,
+):
+    adapter = AMSAdapter()
+    fake = (_FakeStandaloneIndexedAtomNamesKF if indexed_names else _FakeStandaloneReaxoutKF)()
+    monkeypatch.setattr(adapter, "load_kf", lambda _args: fake)
+    args = {"input": "reaxout.kf", "_frame_indices": [2, 0], "progress": False}
+    if streaming:
+        frames = list(adapter.stream(TrajectoryData, args))
+        positions = np.concatenate([frame.positions for frame in frames])
+        iterations = np.concatenate([frame.iterations for frame in frames])
+        elements = frames[0].elements
+        labels = np.concatenate([frame.atom_labels for frame in frames])
+        cells = np.concatenate([frame.simulation.cell_lengths for frame in frames])
+    else:
+        trajectory = adapter.load_trajectory(args)
+        positions, iterations = trajectory.positions, trajectory.iterations
+        elements, labels = trajectory.elements, trajectory.atom_labels
+        cells = trajectory.simulation.cell_lengths
+    np.testing.assert_allclose(positions, [[[2, 0, 0], [4, 0, 0]], [[0, 0, 0], [2, 0, 0]]])
+    np.testing.assert_allclose(cells, [[12, 12, 20], [10, 10, 20]])
+    assert iterations.tolist() == [2000, 0]
+    assert elements == ["Al", "N"]
+    assert labels.tolist() == [["Al", "N"], ["Al", "N"]]
+    assert fake.section_reads == []
+    assert "Coordinates 1000" not in fake.history_reads
+    assert "Atom names 1000" not in fake.history_reads
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_ams_standard_bohr_coordinates_with_frame_indexed_species(monkeypatch, streaming):
+    class IndexedNamesKF(_FakeKF):
+        def read(self, section, variable):
+            if (section, variable) == ("Molecule", "AtomSymbols"):
+                raise KeyError(variable)
+            if section == "History" and variable in {"Atom names(1)", "Atom names(3)"}:
+                return "C O"
+            return super().read(section, variable)
+
+    adapter = AMSAdapter()
+    monkeypatch.setattr(adapter, "load_kf", lambda _args: IndexedNamesKF())
+    args = {"input": "ams.rkf", "_frame_indices": [2, 0], "progress": False}
+    frames = list(adapter.stream(TrajectoryData, args)) if streaming else [adapter.load_trajectory(args)]
+    positions = np.concatenate([frame.positions for frame in frames])
+    np.testing.assert_allclose(
+        positions, np.array([[[2, 0, 0], [4, 0, 0]], [[0, 0, 0], [2, 0, 0]]]) * 0.529177210903,
+    )
+    assert all(frame.elements == ["C", "O"] for frame in frames)
+    assert np.concatenate([frame.iterations for frame in frames]).tolist() == [30, 10]
+
+
+def test_ams_eager_charge_export_preserves_standalone_units_species_and_charges(tmp_path, monkeypatch):
+    from reaxkit.analysis.ferroelectrics.charge_extxyz import ChargeExtendedXYZRequest, ChargeExtendedXYZTask
+
+    adapter = AMSAdapter()
+    monkeypatch.setattr(adapter, "load_kf", lambda _args: _FakeStandaloneIndexedAtomNamesKF())
+    data = adapter.load_electrostatics({"input": str(tmp_path / "reaxout.kf")})
+    output = tmp_path / "charges.extxyz"
+    result = ChargeExtendedXYZTask().run(data, ChargeExtendedXYZRequest(
+        frames=[0, 2], _output_path=str(output),
+    ))
+    lines = output.read_text().splitlines()
+    assert result.iterations.tolist() == [0, 2000]
+    assert lines[2].split() == ["Al", "0", "0", "0", "1", "1.5", "0"]
+    assert lines[3].split() == ["N", "2", "0", "0", "2", "-1.5", "0"]
+    assert lines[6].split()[:6] == ["Al", "2", "0", "0", "1", "1.7"]
+    assert float(lines[6].split()[6]) == pytest.approx(0.2)
+
+
 def test_ams_adapter_streams_history_as_one_frame_payloads(monkeypatch):
     adapter = AMSAdapter()
     fake = _FakeKF()
